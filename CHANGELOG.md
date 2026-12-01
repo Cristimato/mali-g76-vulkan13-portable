@@ -1,5 +1,14 @@
 # Changelog
 
+## v6.0 — 2026-12-01
+- vkshim v6.0 (o mesmo do módulo rosemary-vulkan13 v6.0), build `portable`.
+- `timestampPeriod` corrigido (o r49 informa o dobro do real).
+- Com `hud=1`: telemetria de render passes no CSV (passes, anexos carregados/gravados, MB, cópias,
+  barreiras, junções) e trace de 1 quadro (`debug.vkshim.trace`, precisa de root para a prop).
+- `merge=1` (por jogo, desligado por padrão): junção de render passes vizinhos do mesmo framebuffer.
+  BT3: 31,6 fps / p95 36,7 ms contra 29,75 / 39,6 na v5.7.
+- `tools/malihw/malihw.c`: leitor dos contadores de hardware da G76 (precisa de root).
+
 ## v5.7 — 2026-11-27
 - vkshim v5.7 (o mesmo do módulo rosemary-vulkan13 v5.7), build `portable`.
 - Por jogo em `Android/data/<pacote>/vkshim.conf` (desligado por padrão):

@@ -82,9 +82,10 @@ void hud_init(const char *pkg) {
         if (td) { snprintf(csv_path, sizeof csv_path, "%s", td); csv = fopen(csv_path, "w"); }
     }
     if (csv) {
-        fprintf(csv, "t_s,fps,ft_med_ms,ft_p95_ms,ft_max_ms,espera_ms,lat_gpu_ms,submits_quadro,draws_quadro,pipes_novos,pipe_ms,gpu_mhz,gpu_uso_pct,temp_c\n");
+        fprintf(csv, "t_s,fps,ft_med_ms,ft_p95_ms,ft_max_ms,espera_ms,lat_gpu_ms,submits_quadro,draws_quadro,pipes_novos,pipe_ms,gpu_mhz,gpu_uso_pct,temp_c,passes_quadro,anexos_lidos,anexos_gravados,mb_lidos_quadro,mb_gravados_quadro,copias_quadro,barreiras_quadro,juntados_quadro,desfeitos_quadro\n");
         fflush(csv);
         LOGI("hud ligado: %s", csv_path);
+        hudrp_init(csv_path);
     } else LOGI("hud: não consegui criar o CSV (só logcat)");
     /* zona térmica da CPU/SoC (a G90T não tem zona só da GPU) */
     for (int i = 0; i < 40 && !thermal[0]; i++) {
@@ -109,7 +110,7 @@ void hud_device(VkDevice d, VkPhysicalDevice pd, VkInstance inst, PFN_vkGetDevic
     GET(cwt, "vkCmdWriteTimestamp");
     PFN_vkGetPhysicalDeviceProperties gp = (void *)gipa(inst, "vkGetPhysicalDeviceProperties");
     PFN_vkGetPhysicalDeviceQueueFamilyProperties gq = (void *)gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
-    if (gp) { VkPhysicalDeviceProperties pr; gp(pd, &pr); D.period = pr.limits.timestampPeriod; }
+    if (gp) { VkPhysicalDeviceProperties pr; gp(pd, &pr); D.period = vkshim_ts_period(pr.limits.timestampPeriod); }
     if (gq) {
         uint32_t n = 0; gq(pd, &n, NULL);
         if (n > 16) n = 16;
@@ -291,16 +292,17 @@ static void emit_second(long long now) {
     if (read_small("/sys/kernel/ged/hal/current_freqency", b, sizeof b) > 0) { int i_, k_; if (sscanf(b, "%d %d", &i_, &k_) == 2) mhz = k_ / 1000; }
     if (read_small("/sys/kernel/ged/hal/gpu_utilization", b, sizeof b) > 0) { int a_; if (sscanf(b, "%d", &a_) == 1) uso = a_; }
     if (thermal[0] && read_small(thermal, b, sizeof b) > 0) tc = atoi(b) / 1000.0;
+    HudRp rp; hudrp_second(frames, now, &rp);
     if (csv) {
-        fprintf(csv, "%.0f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.0f,%u,%.1f,%d,%d,%.1f\n",
+        fprintf(csv, "%.0f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.0f,%u,%.1f,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
                 (now - t_start) / 1e9, fps, ftm, p95, mx, esp, lmed, (double)submits / fr, (double)hud_draws / fr,
-                pipes, pipe_ns / 1e6, mhz, uso, tc);
+                pipes, pipe_ns / 1e6, mhz, uso, tc, rp.passes, rp.loads, rp.stores, rp.load_mb, rp.store_mb, rp.copies, rp.barriers, rp.merges, rp.splits);
         fflush(csv);
     }
     s5_fps += fps; s5_ft += ftm; s5_gpu += esp; if (mx > s5_max) s5_max = mx; s5_n++;
     if (++lines % 5 == 0 && s5_n) {
-        LOGI("hud: %.1f fps | quadro %.1f ms (pior %.1f) | esperando a GPU %.1f ms/quadro | %.0f draws | %u pipes novos | %d MHz uso %d%% | %.1f °C",
-             s5_fps / s5_n, s5_ft / s5_n, s5_max, s5_gpu / s5_n, (double)hud_draws / fr, pipes, mhz, uso, tc);
+        LOGI("hud: %.1f fps | quadro %.1f ms (pior %.1f) | esperando a GPU %.1f ms/quadro | %.0f draws | %u pipes novos | %d MHz uso %d%% | %.1f °C | %.0f passes, %.0f MB lidos + %.0f MB gravados/quadro",
+             s5_fps / s5_n, s5_ft / s5_n, s5_max, s5_gpu / s5_n, (double)hud_draws / fr, pipes, mhz, uso, tc, rp.passes, rp.load_mb, rp.store_mb);
         s5_fps = s5_ft = s5_gpu = s5_max = 0; s5_n = 0;
     }
     frames = submits = pipes = nft = 0; pipe_ns = 0; hud_draws = 0;
@@ -308,6 +310,7 @@ static void emit_second(long long now) {
 }
 
 void hud_present(void) {
+    tr_present();
     long long now = now_ns();
     if (last_present && nft < MAXFT) ft[nft++] = now - last_present;
     last_present = now;

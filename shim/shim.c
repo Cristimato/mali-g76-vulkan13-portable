@@ -65,7 +65,7 @@ static long long mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONI
 #include "clipcull.h"
 #include "spvemu.h"
 
-#define VKSHIM_VERSION "5.7"
+#define VKSHIM_VERSION "6.0"
 #ifndef BCN_DEFAULT
 #define BCN_DEFAULT 0
 #endif
@@ -156,6 +156,7 @@ static int set_key(const char *k, const char *v) {
     if (!strcmp(k, "bcn")) { if (on || off) { bcn_on = on; bcn_forced = 1; } return 1; }
     if (!strcmp(k, "fake")) { set_fake(v); return 1; }
     if (!strcmp(k, "hud")) { hud_on = on; return 1; }
+    if (!strcmp(k, "merge")) { merge_on = on; return 1; }
     if (!strcmp(k, "waterfall")) { if (off) wf_on = 0; else if (on) wf_on = 1; return 1; }
     if (!strcmp(k, "aniso")) { smp_aniso = atoi(v); if (smp_aniso < 0) smp_aniso = -1; return 1; }
     if (!strcmp(k, "lodbias")) { smp_lodbias = (float)atof(v); return 1; }
@@ -197,7 +198,7 @@ static void load_config(void) {
     char *c = strchr(pkg, ':'); if (c) *c = 0;
     load_conf_file();
     static const char *keys[] = { "spv", "pcache", "clip", "clamp", "drawid", "errata", "nonsolid", "bcn", "fake", "hud", "waterfall",
-                                  "aniso", "lodbias", "mip", "fp16", "fps" };
+                                  "aniso", "lodbias", "mip", "fp16", "fps", "merge" };
     char v[PROP_VALUE_MAX], name[64];
     if (prop("debug.vkshim", v) > 0) set_key("debug", v);
     for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
@@ -241,6 +242,7 @@ static PFN_vkDestroyCommandPool real_dcp;
 static PFN_vkBeginCommandBuffer real_bcb;
 static PFN_vkCmdExecuteCommands real_cec;
 static PFN_vkCmdBindPipeline real_cbp;
+static PFN_vkCmdBindDescriptorSets real_cbds;
 static PFN_vkGetBufferDeviceAddress real_gbda;
 static VkDevice g_dev;
 static PFN_vkCmdSetCullMode real_scm;
@@ -258,6 +260,33 @@ static PFN_vkDestroyImage real_dimg;
 static PFN_vkCreateImageView real_civ;
 static PFN_vkDestroyImageView real_div;
 static PFN_vkCmdBeginRendering real_cbr;
+/* telemetria de render passes (v6) */
+static PFN_vkCreateRenderPass real_crp1;
+static PFN_vkDestroyRenderPass real_drp;
+static PFN_vkCreateFramebuffer real_cfb;
+static PFN_vkDestroyFramebuffer real_dfb;
+static PFN_vkCmdBeginRenderPass real_cbrp;
+static PFN_vkCmdBeginRenderPass2 real_cbrp2;
+static PFN_vkCmdCopyImage real_cci;
+static PFN_vkCmdBlitImage real_cbi;
+static PFN_vkCmdCopyBufferToImage real_cbti;
+static PFN_vkCmdCopyImageToBuffer real_citb;
+static PFN_vkCmdResolveImage real_cri;
+static PFN_vkCmdCopyImage2 real_cci2;
+static PFN_vkCmdBlitImage2 real_cbi2;
+static PFN_vkCmdCopyBufferToImage2 real_cbti2;
+static PFN_vkCmdCopyImageToBuffer2 real_citb2;
+static PFN_vkCmdResolveImage2 real_cri2;
+static PFN_vkCmdPipelineBarrier real_cpb;
+static PFN_vkCmdPipelineBarrier2 real_cpb2;
+static PFN_vkEndCommandBuffer real_ecb2;
+static PFN_vkCmdEndRenderPass real_cerp;
+static PFN_vkCmdEndRenderPass2 real_cerp2;
+static PFN_vkCmdEndRendering real_cer;
+static PFN_vkCmdSetScissor real_css;
+static PFN_vkCmdClearAttachments real_cca;
+static PFN_vkCmdClearColorImage real_ccci;
+static PFN_vkCmdClearDepthStencilImage real_ccdsi;
 static PFN_vkCreateRenderPass2 real_crp2;
 
 static VkInstance g_inst;
@@ -686,6 +715,7 @@ static VKAPI_ATTR void VKAPI_CALL my_gpdf2(VkPhysicalDevice pd, VkPhysicalDevice
 }
 
 static void fake_props(VkPhysicalDeviceProperties *p) {
+    p->limits.timestampPeriod = vkshim_ts_period(p->limits.timestampPeriod);
     if ((fake & F_MDI) && p->limits.maxDrawIndirectCount < (1u << 30)) p->limits.maxDrawIndirectCount = 1u << 30;
     /* o driver informa 0 planos; com o recurso anunciado o mínimo da especificação é 8 */
     if ((fake & F_CLIPDIST) && p->limits.maxClipDistances < 8) {
@@ -1440,7 +1470,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_acb(VkDevice d, const VkCommandBufferAl
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL my_fcb(VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *c) {
-    for (uint32_t i = 0; i < n; i++) if (c[i]) { free(hdel(&cbs, HK(c[i]))); compat_cb_free(c[i]); }
+    for (uint32_t i = 0; i < n; i++) if (c[i]) { free(hdel(&cbs, HK(c[i]))); compat_cb_free(c[i]); rpm_cb_free(c[i]); }
     real_fcb(d, p, n, c);
 }
 static VKAPI_ATTR void VKAPI_CALL my_dcp(VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) {
@@ -1449,7 +1479,7 @@ static VKAPI_ATTR void VKAPI_CALL my_dcp(VkDevice d, VkCommandPool p, const VkAl
     for (int b = 0; b < 1024; b++)
         for (HEnt **pp = &cbs.b[b]; *pp;) {
             CbSt *s = (*pp)->v;
-            if (s->pool == p) { HEnt *e = *pp; *pp = e->next; compat_cb_free((VkCommandBuffer)(uintptr_t)e->k); free(e->v); free(e); }
+            if (s->pool == p) { HEnt *e = *pp; *pp = e->next; compat_cb_free((VkCommandBuffer)(uintptr_t)e->k); rpm_cb_free((VkCommandBuffer)(uintptr_t)e->k); free(e->v); free(e); }
             else pp = &(*pp)->next;
         }
     pthread_mutex_unlock(&cbs.mu);
@@ -1459,9 +1489,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_bcb(VkCommandBuffer cb, const VkCommand
     CbSt *s = hget(&cbs, HK(cb));
     if (s) cb_reset(s);
     compat_cb_begin(cb);
+    if (merge_on) rpm_cb_begin(cb);
+    tr_bcb(cb);
     return real_bcb(cb, bi);
 }
 static VKAPI_ATTR void VKAPI_CALL my_cec(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *sec) {
+    tr_note(cb, "EXEC_SECUNDARIOS", n);
+    if (merge_on) rpm_flush(cb);
     real_cec(cb, n, sec);
     CbSt *s = hget(&cbs, HK(cb));
     if (s) cb_reset(s);     /* depois de executar secundários o estado do primário é indefinido */
@@ -1489,6 +1523,7 @@ static VKAPI_ATTR void VKAPI_CALL my_scm(VkCommandBuffer cb, VkCullModeFlags m) 
 static VKAPI_ATTR void VKAPI_CALL my_cbp(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
     real_cbp(cb, bp, p);
     if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
+    tr_pipe(cb);
     CbSt *s = cb_get(cb);
     if (!s) return;
     PInfo *pi = hget(&pipes, HK(p));
@@ -1514,25 +1549,29 @@ static inline void drawid_set(VkCommandBuffer cb, CbSt *s, uint32_t v) {
 }
 static void shim_drawid(VkCommandBuffer cb, uint32_t i) { CbSt *s = drawid_cb(cb); if (s) drawid_set(cb, s, i); hud_draws++; }
 static VKAPI_ATTR void VKAPI_CALL my_cdraw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
-    hud_draws++;
+    hud_draws++; tr_draw(cb, 1);
+    if (merge_on) rpm_draw(cb);
     CbSt *s = drawid_cb(cb);
     if (s) drawid_set(cb, s, 0);
     real_cdraw(cb, vc, ic, fv, fi);
 }
 static VKAPI_ATTR void VKAPI_CALL my_cdrawi(VkCommandBuffer cb, uint32_t xc, uint32_t ic, uint32_t fx, int32_t vo, uint32_t fi) {
-    hud_draws++;
+    hud_draws++; tr_draw(cb, 1);
+    if (merge_on) rpm_draw(cb);
     CbSt *s = drawid_cb(cb);
     if (s) drawid_set(cb, s, 0);
     real_cdrawi(cb, xc, ic, fx, vo, fi);
 }
 static VKAPI_ATTR void VKAPI_CALL my_cdi(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t n, uint32_t stride) {
-    hud_draws += n;
+    hud_draws += n; tr_draw(cb, n);
+    if (merge_on) rpm_draw(cb);
     CbSt *s = drawid_cb(cb);
     if (n <= 1 || realf.multiDrawIndirect) { if (s) drawid_set(cb, s, 0); real_cdi(cb, b, off, n, stride); return; }
     for (uint32_t i = 0; i < n; i++) { if (s) drawid_set(cb, s, i); real_cdi(cb, b, off + (VkDeviceSize)i * stride, 1, stride); }
 }
 static VKAPI_ATTR void VKAPI_CALL my_cdii(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, uint32_t n, uint32_t stride) {
-    hud_draws += n;
+    hud_draws += n; tr_draw(cb, n);
+    if (merge_on) rpm_draw(cb);
     CbSt *s = drawid_cb(cb);
     if (n <= 1 || realf.multiDrawIndirect) { if (s) drawid_set(cb, s, 0); real_cdii(cb, b, off, n, stride); return; }
     for (uint32_t i = 0; i < n; i++) { if (s) drawid_set(cb, s, i); real_cdii(cb, b, off + (VkDeviceSize)i * stride, 1, stride); }
@@ -1557,6 +1596,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_cimg(VkDevice d, const VkImageCreateInf
     }
     VkResult r = real_cimg(d, ci, a, out);
     if (r != VK_SUCCESS) return r;
+    if (hud_on || merge_on) hudrp_image(*out, ci->extent.width, ci->extent.height, ci->format);
     int ext = 0;
     for (const VkBaseInStructure *b = ci->pNext; b; b = b->pNext)
         if (b->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO || b->sType == (VkStructureType)1000010000 /* NATIVE_BUFFER_ANDROID */ ||
@@ -1574,7 +1614,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_civ(VkDevice d, const VkImageViewCreate
     const VkImageViewCreateInfo *use = ci;
     ImgInfo *ii = hget(&imgs, HK(ci->image));
     /* MK-07: view 2D/2D array de imagem 3D com VK_REMAINING_*: contagens explícitas */
-    if (ii && ii->is3d && (ci->viewType == VK_IMAGE_VIEW_TYPE_2D || ci->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
+    if (errata_on && ii && ii->is3d && (ci->viewType == VK_IMAGE_VIEW_TYPE_2D || ci->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
         (ci->subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS || ci->subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS)) {
         c2 = *ci;
         VkImageSubresourceRange *sr = &c2.subresourceRange;
@@ -1587,7 +1627,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_civ(VkDevice d, const VkImageViewCreate
         __sync_fetch_and_add(&n_fix_views, 1);
     }
     VkResult r = real_civ(d, use, a, out);
-    if (r == VK_SUCCESS && !(ii && ii->external)) {
+    if (r == VK_SUCCESS && (hud_on || merge_on)) hudrp_view(*out, ci->format, ci->image);
+    if (r == VK_SUCCESS && errata_on && !(ii && ii->external)) {
         ViewInfo *vi = calloc(1, sizeof *vi);
         if (vi) { vi->img = ci->image; free(hput(&views, HK(*out), vi)); }
     }
@@ -1614,6 +1655,7 @@ static void quar_flush(VkDevice d, VkImage only) {
 }
 
 static VKAPI_ATTR void VKAPI_CALL my_div(VkDevice d, VkImageView v, const VkAllocationCallbacks *a) {
+    if (hud_on && v) hudrp_view_destroy(v);
     ViewInfo *vi = v ? hdel(&views, HK(v)) : NULL;
     if (vi && vi->seen && errata_on && !a) {
         pthread_mutex_lock(&q_mu);
@@ -1635,6 +1677,7 @@ static VKAPI_ATTR void VKAPI_CALL my_div(VkDevice d, VkImageView v, const VkAllo
 
 static VKAPI_ATTR void VKAPI_CALL my_dimg(VkDevice d, VkImage img, const VkAllocationCallbacks *a) {
     if (img) {
+        if (hud_on) hudrp_image_destroy(img);
         quar_flush(d, img);       /* views em quarentena desta imagem vão antes dela */
         free(hdel(&imgs, HK(img)));
     }
@@ -1699,8 +1742,7 @@ static const void *find_node(const void *head, VkStructureType st) {
     return NULL;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL my_crp2(VkDevice d, const VkRenderPassCreateInfo2 *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
-    if (!errata_on) return real_crp2(d, ci, a, out);
+static VkResult crp2_errata(VkDevice d, const VkRenderPassCreateInfo2 *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
     enum { MAXS = 256 };
     SavedL sl[MAXS]; int nsl = 0;
     SavedN sn[MAXS]; int nsn = 0;
@@ -1748,12 +1790,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_crp2(VkDevice d, const VkRenderPassCrea
     return r;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL my_crp2(VkDevice d, const VkRenderPassCreateInfo2 *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    VkResult r = errata_on ? crp2_errata(d, ci, a, out) : real_crp2(d, ci, a, out);
+    if (r == VK_SUCCESS && hud_on) {
+        HudAtt at[16]; uint32_t n = ci->attachmentCount < 16 ? ci->attachmentCount : 16;
+        for (uint32_t i = 0; i < n; i++) {
+            const VkAttachmentDescription2 *x = &ci->pAttachments[i];
+            at[i] = (HudAtt){ x->format, x->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 1 : x->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 2 : 0,
+                              x->storeOp == VK_ATTACHMENT_STORE_OP_STORE, x->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD,
+                              x->stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE, (uint8_t)x->samples };
+        }
+        hudrp_renderpass(*out, n, at);
+    }
+    if (r == VK_SUCCESS) rpm_rp2(*out, ci);
+    return r;
+}
+
 static void mark_seen(VkImageView v) {
     if (!v) return;
     ViewInfo *vi = hget(&views, HK(v));
     if (vi) vi->seen = 1;
 }
 static VKAPI_ATTR void VKAPI_CALL my_cbr(VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    if (merge_on) rpm_flush(cb);
+    if (hud_on) { hudrp_rendering(ri); tr_rendering(cb, ri); }
     if (!errata_on) { real_cbr(cb, ri); return; }
     for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) { mark_seen(ri->pColorAttachments[i].imageView); mark_seen(ri->pColorAttachments[i].resolveImageView); }
     if (ri->pDepthAttachment) { mark_seen(ri->pDepthAttachment->imageView); mark_seen(ri->pDepthAttachment->resolveImageView); }
@@ -1774,6 +1834,106 @@ static VKAPI_ATTR void VKAPI_CALL my_cbr(VkCommandBuffer cb, const VkRenderingIn
     }
     real_cbr(cb, ri);
 }
+
+/* ---- telemetria de render passes (v6): só conta e repassa ---- */
+static VKAPI_ATTR VkResult VKAPI_CALL my_crp1(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    VkResult r = real_crp1(d, ci, a, out);
+    if (r == VK_SUCCESS) {
+        HudAtt at[16]; uint32_t n = ci->attachmentCount < 16 ? ci->attachmentCount : 16;
+        for (uint32_t i = 0; i < n; i++) {
+            const VkAttachmentDescription *x = &ci->pAttachments[i];
+            at[i] = (HudAtt){ x->format, x->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 1 : x->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 2 : 0,
+                              x->storeOp == VK_ATTACHMENT_STORE_OP_STORE, x->stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD,
+                              x->stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE, (uint8_t)x->samples };
+        }
+        hudrp_renderpass(*out, n, at);
+        rpm_rp1(*out, ci);
+    }
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL my_drp(VkDevice d, VkRenderPass rp, const VkAllocationCallbacks *a) { hudrp_renderpass_destroy(rp); rpm_rp_destroy(rp); real_drp(d, rp, a); }
+static VKAPI_ATTR VkResult VKAPI_CALL my_cfb(VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *out) {
+    VkResult r = real_cfb(d, ci, a, out);
+    if (r == VK_SUCCESS) hudrp_framebuffer(*out, ci->width, ci->height, ci->attachmentCount, (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) ? NULL : ci->pAttachments);
+    if (r == VK_SUCCESS) rpm_fb(*out, ci);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL my_dfb(VkDevice d, VkFramebuffer fb, const VkAllocationCallbacks *a) { hudrp_framebuffer_destroy(fb); rpm_fb_destroy(fb); real_dfb(d, fb, a); }
+static VKAPI_ATTR void VKAPI_CALL my_cbrp(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
+    hudrp_begin(bi->renderPass, bi->framebuffer, &bi->renderArea); tr_rp_begin(cb, bi->renderPass, bi->framebuffer, &bi->renderArea);
+    if (merge_on) rpm_begin(cb, bi, c, 0); else real_cbrp(cb, bi, c);
+}
+static VKAPI_ATTR void VKAPI_CALL my_cbrp2(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, const VkSubpassBeginInfo *si) {
+    hudrp_begin(bi->renderPass, bi->framebuffer, &bi->renderArea); tr_rp_begin(cb, bi->renderPass, bi->framebuffer, &bi->renderArea);
+    if (merge_on && !si->pNext) rpm_begin(cb, bi, si->contents, 1); else { if (merge_on) rpm_flush(cb); real_cbrp2(cb, bi, si); }
+}
+#define CNT_COPY hud_copies++; if (merge_on) rpm_flush(cb)
+static VKAPI_ATTR void VKAPI_CALL my_cci(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy *r) { CNT_COPY; tr_copy(cb, "COPY_IMG", (uint64_t)s, (uint64_t)d); real_cci(cb, s, sl, d, dl, n, r); }
+static VKAPI_ATTR void VKAPI_CALL my_cbi(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageBlit *r, VkFilter f) { CNT_COPY; tr_copy(cb, "BLIT", (uint64_t)s, (uint64_t)d); real_cbi(cb, s, sl, d, dl, n, r, f); }
+static VKAPI_ATTR void VKAPI_CALL my_cbti(VkCommandBuffer cb, VkBuffer s, VkImage d, VkImageLayout dl, uint32_t n, const VkBufferImageCopy *r) { CNT_COPY; tr_copy(cb, "COPY_BUF->IMG", 0, (uint64_t)d); real_cbti(cb, s, d, dl, n, r); }
+static VKAPI_ATTR void VKAPI_CALL my_citb(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy *r) { CNT_COPY; tr_copy(cb, "COPY_IMG->BUF", (uint64_t)s, 0); real_citb(cb, s, sl, d, n, r); }
+static VKAPI_ATTR void VKAPI_CALL my_cri(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageResolve *r) { CNT_COPY; tr_copy(cb, "RESOLVE", (uint64_t)s, (uint64_t)d); real_cri(cb, s, sl, d, dl, n, r); }
+static VKAPI_ATTR void VKAPI_CALL my_cci2(VkCommandBuffer cb, const VkCopyImageInfo2 *i) { CNT_COPY; tr_copy(cb, "COPY_IMG2", (uint64_t)i->srcImage, (uint64_t)i->dstImage); real_cci2(cb, i); }
+static VKAPI_ATTR void VKAPI_CALL my_cbi2(VkCommandBuffer cb, const VkBlitImageInfo2 *i) { CNT_COPY; tr_copy(cb, "BLIT2", (uint64_t)i->srcImage, (uint64_t)i->dstImage); real_cbi2(cb, i); }
+static VKAPI_ATTR void VKAPI_CALL my_cbti2(VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *i) { CNT_COPY; tr_copy(cb, "COPY_BUF->IMG2", 0, (uint64_t)i->dstImage); real_cbti2(cb, i); }
+static VKAPI_ATTR void VKAPI_CALL my_citb2(VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *i) { CNT_COPY; tr_copy(cb, "COPY_IMG->BUF2", (uint64_t)i->srcImage, 0); real_citb2(cb, i); }
+static VKAPI_ATTR void VKAPI_CALL my_cri2(VkCommandBuffer cb, const VkResolveImageInfo2 *i) { CNT_COPY; tr_copy(cb, "RESOLVE2", (uint64_t)i->srcImage, (uint64_t)i->dstImage); real_cri2(cb, i); }
+static VKAPI_ATTR void VKAPI_CALL my_cpb(VkCommandBuffer cb, VkPipelineStageFlags ss, VkPipelineStageFlags ds, VkDependencyFlags df, uint32_t nm, const VkMemoryBarrier *m,
+                                        uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
+    hud_barriers++; tr_barrier(cb, ss, ds, nm, nb, ni, im);
+    if (merge_on && rpm_barrier(cb, ss, ds, df, nm, nb, ni, im)) return;
+    real_cpb(cb, ss, ds, df, nm, m, nb, b, ni, im);
+}
+static VKAPI_ATTR void VKAPI_CALL my_cpb2(VkCommandBuffer cb, const VkDependencyInfo *di) { hud_barriers++; tr_barrier2(cb, di); if (merge_on && rpm_barrier2(cb, di)) return; real_cpb2(cb, di); }
+
+static VKAPI_ATTR VkResult VKAPI_CALL my_ecb2(VkCommandBuffer cb) { tr_ecb(cb); if (merge_on) rpm_cb_end(cb); return real_ecb2(cb); }
+static VKAPI_ATTR void VKAPI_CALL my_cbds(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n,
+                                          const VkDescriptorSet *s, uint32_t nd, const uint32_t *dyn) {
+    tr_bind(cb, bp, first, n, s); if (merge_on) rpm_bind(cb, bp, first, n, s); real_cbds(cb, bp, l, first, n, s, nd, dyn);
+}
+static VKAPI_ATTR void VKAPI_CALL my_cerp(VkCommandBuffer cb) { tr_rp_end(cb); if (merge_on) rpm_end(cb); else real_cerp(cb); }
+static VKAPI_ATTR void VKAPI_CALL my_cerp2(VkCommandBuffer cb, const VkSubpassEndInfo *e) { tr_rp_end(cb); if (merge_on && !e->pNext) rpm_end(cb); else real_cerp2(cb, e); }
+static VKAPI_ATTR void VKAPI_CALL my_cer(VkCommandBuffer cb) { tr_rp_end(cb); real_cer(cb); }
+static VKAPI_ATTR void VKAPI_CALL my_css(VkCommandBuffer cb, uint32_t f, uint32_t n, const VkRect2D *r) { tr_scissor(cb, f, n, r); real_css(cb, f, n, r); }
+static VKAPI_ATTR void VKAPI_CALL my_cca(VkCommandBuffer cb, uint32_t na, const VkClearAttachment *a, uint32_t nr, const VkClearRect *r) { tr_note(cb, "CLEAR_ATTACHMENTS", na); real_cca(cb, na, a, nr, r); }
+static VKAPI_ATTR void VKAPI_CALL my_ccci(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearColorValue *c, uint32_t n, const VkImageSubresourceRange *r) { tr_copy(cb, "CLEAR_COLOR_IMG", 0, (uint64_t)i); if (merge_on) rpm_flush(cb); real_ccci(cb, i, l, c, n, r); }
+static VKAPI_ATTR void VKAPI_CALL my_ccdsi(VkCommandBuffer cb, VkImage i, VkImageLayout l, const VkClearDepthStencilValue *c, uint32_t n, const VkImageSubresourceRange *r) { tr_copy(cb, "CLEAR_DS_IMG", 0, (uint64_t)i); if (merge_on) rpm_flush(cb); real_ccdsi(cb, i, l, c, n, r); }
+
+/* ---- junção de passes (v6): comandos que não podem ficar dentro do pass real adiado ---- */
+#define FLW(nm, pfn, params, args) static pfn real_##nm; static VKAPI_ATTR void VKAPI_CALL my_##nm params { rpm_flush(cb); real_##nm args; }
+FLW(disp, PFN_vkCmdDispatch, (VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z), (cb, x, y, z))
+FLW(dispi, PFN_vkCmdDispatchIndirect, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o), (cb, b, o))
+FLW(dispb, PFN_vkCmdDispatchBase, (VkCommandBuffer cb, uint32_t a, uint32_t b, uint32_t c, uint32_t x, uint32_t y, uint32_t z), (cb, a, b, c, x, y, z))
+FLW(cpbuf, PFN_vkCmdCopyBuffer, (VkCommandBuffer cb, VkBuffer s, VkBuffer d, uint32_t n, const VkBufferCopy *r), (cb, s, d, n, r))
+FLW(cpbuf2, PFN_vkCmdCopyBuffer2, (VkCommandBuffer cb, const VkCopyBufferInfo2 *i), (cb, i))
+FLW(fillb, PFN_vkCmdFillBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, uint32_t d), (cb, b, o, s, d))
+FLW(updb, PFN_vkCmdUpdateBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkDeviceSize s, const void *d), (cb, b, o, s, d))
+FLW(sev, PFN_vkCmdSetEvent, (VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags m), (cb, e, m))
+FLW(rev, PFN_vkCmdResetEvent, (VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags m), (cb, e, m))
+FLW(sev2, PFN_vkCmdSetEvent2, (VkCommandBuffer cb, VkEvent e, const VkDependencyInfo *d), (cb, e, d))
+FLW(rev2, PFN_vkCmdResetEvent2, (VkCommandBuffer cb, VkEvent e, VkPipelineStageFlags2 m), (cb, e, m))
+FLW(wev, PFN_vkCmdWaitEvents, (VkCommandBuffer cb, uint32_t n, const VkEvent *e, VkPipelineStageFlags s, VkPipelineStageFlags d, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im), (cb, n, e, s, d, nm, m, nb, b, ni, im))
+FLW(wev2, PFN_vkCmdWaitEvents2, (VkCommandBuffer cb, uint32_t n, const VkEvent *e, const VkDependencyInfo *d), (cb, n, e, d))
+FLW(rqp, PFN_vkCmdResetQueryPool, (VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t n), (cb, p, f, n))
+FLW(cqpr, PFN_vkCmdCopyQueryPoolResults, (VkCommandBuffer cb, VkQueryPool p, uint32_t f, uint32_t n, VkBuffer b, VkDeviceSize o, VkDeviceSize st, VkQueryResultFlags fl), (cb, p, f, n, b, o, st, fl))
+FLW(bq, PFN_vkCmdBeginQuery, (VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControlFlags f), (cb, p, q, f))
+FLW(eq, PFN_vkCmdEndQuery, (VkCommandBuffer cb, VkQueryPool p, uint32_t q), (cb, p, q))
+FLW(wts, PFN_vkCmdWriteTimestamp, (VkCommandBuffer cb, VkPipelineStageFlagBits s, VkQueryPool p, uint32_t q), (cb, s, p, q))
+FLW(wts2, PFN_vkCmdWriteTimestamp2, (VkCommandBuffer cb, VkPipelineStageFlags2 s, VkQueryPool p, uint32_t q), (cb, s, p, q))
+FLW(nsp, PFN_vkCmdNextSubpass, (VkCommandBuffer cb, VkSubpassContents c), (cb, c))
+FLW(nsp2, PFN_vkCmdNextSubpass2, (VkCommandBuffer cb, const VkSubpassBeginInfo *b, const VkSubpassEndInfo *e), (cb, b, e))
+void shim_real_begin(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c, int v2) {
+    if (v2 && real_cbrp2) { VkSubpassBeginInfo si = { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, NULL, c }; real_cbrp2(cb, bi, &si); }
+    else real_cbrp(cb, bi, c);
+}
+void shim_real_end(VkCommandBuffer cb) {
+    if (real_cerp) real_cerp(cb);
+    else { VkSubpassEndInfo e = { VK_STRUCTURE_TYPE_SUBPASS_END_INFO, NULL }; real_cerp2(cb, &e); }
+}
+void shim_real_barrier(VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags df, uint32_t n, const VkImageMemoryBarrier *ib) {
+    real_cpb(cb, s, d, df, 0, NULL, 0, NULL, n, ib);
+}
+void shim_real_barrier2(VkCommandBuffer cb, const VkDependencyInfo *di) { real_cpb2(cb, di); }
 
 /* ---- draw_indirect_count (v4.9.4) ----
  * N = maxDrawCount draws indiretos de 1, cada um com o índice no push constant e o endereço do
@@ -1797,9 +1957,11 @@ static void draw_count(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffe
     if (ok) { uint64_t z = 0; real_cpush(cb, s->pipe.layout, s->pipe.pc_stages, s->pipe.pc_off8, 8, &z); }
 }
 static VKAPI_ATTR void VKAPI_CALL my_cdic(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cbuf, VkDeviceSize coff, uint32_t maxn, uint32_t stride) {
+    if (merge_on) rpm_draw(cb);
     draw_count(cb, b, off, cbuf, coff, maxn, stride, 0);
 }
 static VKAPI_ATTR void VKAPI_CALL my_cdiic(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkBuffer cbuf, VkDeviceSize coff, uint32_t maxn, uint32_t stride) {
+    if (merge_on) rpm_draw(cb);
     draw_count(cb, b, off, cbuf, coff, maxn, stride, 1);
 }
 
@@ -1819,8 +1981,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL my_csmp(VkDevice d, const VkSamplerCreateI
 }
 
 /* ---- HUD (v4.9) ---- */
-static VKAPI_ATTR VkResult VKAPI_CALL my_qs(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) { return hud_submit(q, n, s, f, real_qs); }
-static VKAPI_ATTR VkResult VKAPI_CALL my_qs2(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) { return hud_submit2(q, n, s, f, real_qs2); }
+static VKAPI_ATTR VkResult VKAPI_CALL my_qs(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
+    if (tr_on) for (uint32_t i = 0; i < n; i++) tr_submit(q, s[i].commandBufferCount, s[i].pCommandBuffers);
+    return hud_submit(q, n, s, f, real_qs);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL my_qs2(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f) {
+    if (tr_on) for (uint32_t i = 0; i < n; i++) {
+        VkCommandBuffer c[64]; uint32_t k = s[i].commandBufferInfoCount < 64 ? s[i].commandBufferInfoCount : 64;
+        for (uint32_t j = 0; j < k; j++) c[j] = s[i].pCommandBufferInfos[j].commandBuffer;
+        tr_submit(q, k, c);
+    }
+    return hud_submit2(q, n, s, f, real_qs2);
+}
 static VKAPI_ATTR void VKAPI_CALL my_gdq(VkDevice d, uint32_t fam, uint32_t idx, VkQueue *q) { real_gdq(d, fam, idx, q); hud_queue(d, *q, fam); }
 static VKAPI_ATTR void VKAPI_CALL my_gdq2(VkDevice d, const VkDeviceQueueInfo2 *i, VkQueue *q) { real_gdq2(d, i, q); hud_queue(d, *q, i->queueFamilyIndex); }
 static PFN_vkWaitForFences real_wff; static PFN_vkWaitSemaphores real_wsem;
@@ -1886,6 +2058,36 @@ static PFN_vkVoidFunction hook(const char *n, PFN_vkVoidFunction r) {
     HOOK("vkCmdSetCullModeEXT", real_scm, my_scm)
     if (smp_aniso >= 0 || smp_lodbias != 0.0f || smp_mipnear) { HOOK("vkCreateSampler", real_csmp, my_csmp) }
     if (fps_cap && !hud_on) { HOOK("vkQueueSignalReleaseImageANDROID", real_sria, my_sria) }
+    if (merge_on) {
+        HOOK("vkCmdDispatch", real_disp, my_disp)
+        HOOK("vkCmdDispatchIndirect", real_dispi, my_dispi)
+        HOOK("vkCmdDispatchBase", real_dispb, my_dispb)
+        HOOK("vkCmdDispatchBaseKHR", real_dispb, my_dispb)
+        HOOK("vkCmdCopyBuffer", real_cpbuf, my_cpbuf)
+        HOOK("vkCmdCopyBuffer2", real_cpbuf2, my_cpbuf2)
+        HOOK("vkCmdCopyBuffer2KHR", real_cpbuf2, my_cpbuf2)
+        HOOK("vkCmdFillBuffer", real_fillb, my_fillb)
+        HOOK("vkCmdUpdateBuffer", real_updb, my_updb)
+        HOOK("vkCmdSetEvent", real_sev, my_sev)
+        HOOK("vkCmdResetEvent", real_rev, my_rev)
+        HOOK("vkCmdSetEvent2", real_sev2, my_sev2)
+        HOOK("vkCmdSetEvent2KHR", real_sev2, my_sev2)
+        HOOK("vkCmdResetEvent2", real_rev2, my_rev2)
+        HOOK("vkCmdResetEvent2KHR", real_rev2, my_rev2)
+        HOOK("vkCmdWaitEvents", real_wev, my_wev)
+        HOOK("vkCmdWaitEvents2", real_wev2, my_wev2)
+        HOOK("vkCmdWaitEvents2KHR", real_wev2, my_wev2)
+        HOOK("vkCmdResetQueryPool", real_rqp, my_rqp)
+        HOOK("vkCmdCopyQueryPoolResults", real_cqpr, my_cqpr)
+        HOOK("vkCmdBeginQuery", real_bq, my_bq)
+        HOOK("vkCmdEndQuery", real_eq, my_eq)
+        HOOK("vkCmdWriteTimestamp", real_wts, my_wts)
+        HOOK("vkCmdWriteTimestamp2", real_wts2, my_wts2)
+        HOOK("vkCmdWriteTimestamp2KHR", real_wts2, my_wts2)
+        HOOK("vkCmdNextSubpass", real_nsp, my_nsp)
+        HOOK("vkCmdNextSubpass2", real_nsp2, my_nsp2)
+        HOOK("vkCmdNextSubpass2KHR", real_nsp2, my_nsp2)
+    }
     if (hud_on) {
         HOOK("vkQueueSubmit", real_qs, my_qs)
         HOOK("vkQueueSubmit2", real_qs2, my_qs2)
@@ -1898,10 +2100,48 @@ static PFN_vkVoidFunction hook(const char *n, PFN_vkVoidFunction r) {
         HOOK("vkWaitSemaphoresKHR", real_wsem, my_wsem)
         HOOK("vkQueueWaitIdle", real_qwi, my_qwi)
         HOOK("vkDeviceWaitIdle", real_dwi, my_dwi)
+    }
+    if (hud_on || merge_on) {
         HOOK("vkCmdDraw", real_cdraw, my_cdraw)
         HOOK("vkCmdDrawIndexed", real_cdrawi, my_cdrawi)
         HOOK("vkCmdDrawIndirect", real_cdi, my_cdi)
         HOOK("vkCmdDrawIndexedIndirect", real_cdii, my_cdii)
+        HOOK("vkCreateRenderPass", real_crp1, my_crp1)
+        HOOK("vkDestroyRenderPass", real_drp, my_drp)
+        HOOK("vkCreateFramebuffer", real_cfb, my_cfb)
+        HOOK("vkDestroyFramebuffer", real_dfb, my_dfb)
+        HOOK("vkCmdBeginRenderPass", real_cbrp, my_cbrp)
+        HOOK("vkCmdBeginRenderPass2", real_cbrp2, my_cbrp2)
+        HOOK("vkCmdBeginRenderPass2KHR", real_cbrp2, my_cbrp2)
+        HOOK("vkCmdCopyImage", real_cci, my_cci)
+        HOOK("vkCmdBlitImage", real_cbi, my_cbi)
+        HOOK("vkCmdCopyBufferToImage", real_cbti, my_cbti)
+        HOOK("vkCmdCopyImageToBuffer", real_citb, my_citb)
+        HOOK("vkCmdResolveImage", real_cri, my_cri)
+        HOOK("vkCmdCopyImage2", real_cci2, my_cci2)
+        HOOK("vkCmdCopyImage2KHR", real_cci2, my_cci2)
+        HOOK("vkCmdBlitImage2", real_cbi2, my_cbi2)
+        HOOK("vkCmdBlitImage2KHR", real_cbi2, my_cbi2)
+        HOOK("vkCmdCopyBufferToImage2", real_cbti2, my_cbti2)
+        HOOK("vkCmdCopyBufferToImage2KHR", real_cbti2, my_cbti2)
+        HOOK("vkCmdCopyImageToBuffer2", real_citb2, my_citb2)
+        HOOK("vkCmdCopyImageToBuffer2KHR", real_citb2, my_citb2)
+        HOOK("vkCmdResolveImage2", real_cri2, my_cri2)
+        HOOK("vkCmdResolveImage2KHR", real_cri2, my_cri2)
+        HOOK("vkCmdPipelineBarrier", real_cpb, my_cpb)
+        HOOK("vkCmdPipelineBarrier2", real_cpb2, my_cpb2)
+        HOOK("vkCmdPipelineBarrier2KHR", real_cpb2, my_cpb2)
+        HOOK("vkEndCommandBuffer", real_ecb2, my_ecb2)
+        HOOK("vkCmdEndRenderPass", real_cerp, my_cerp)
+        HOOK("vkCmdEndRenderPass2", real_cerp2, my_cerp2)
+        HOOK("vkCmdEndRenderPass2KHR", real_cerp2, my_cerp2)
+        HOOK("vkCmdEndRendering", real_cer, my_cer)
+        HOOK("vkCmdEndRenderingKHR", real_cer, my_cer)
+        HOOK("vkCmdSetScissor", real_css, my_css)
+        HOOK("vkCmdBindDescriptorSets", real_cbds, my_cbds)
+        HOOK("vkCmdClearAttachments", real_cca, my_cca)
+        HOOK("vkCmdClearColorImage", real_ccci, my_ccci)
+        HOOK("vkCmdClearDepthStencilImage", real_ccdsi, my_ccdsi)
     }
     if (fake & F_MDI) {
         HOOK("vkCmdDrawIndirect", real_cdi, my_cdi)
@@ -1913,9 +2153,10 @@ static PFN_vkVoidFunction hook(const char *n, PFN_vkVoidFunction r) {
             HOOK("vkDestroyPipelineLayout", real_dpl, my_dpl)
         }
     }
-    if (errata_on) {
+    if (errata_on || hud_on || merge_on) {
         HOOK("vkCreateImage", real_cimg, my_cimg)
         HOOK("vkDestroyImage", real_dimg, my_dimg)
+   /* erratas e/ou telemetria de passes; cada função checa o seu */
         HOOK("vkCreateImageView", real_civ, my_civ)
         HOOK("vkDestroyImageView", real_div, my_div)
         HOOK("vkCmdBeginRendering", real_cbr, my_cbr)

@@ -1,5 +1,6 @@
 // compat (v4.9.2): extensões emuladas no vkshim. Veja compat.h.
 #include "compat.h"
+#include "hud.h"
 #include <android/log.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -470,6 +471,7 @@ static VKAPI_ATTR void VKAPI_CALL my_uds(VkDevice d, uint32_t n, const VkWriteDe
     void *mem;
     const VkWriteDescriptorSet *pw = patch_writes(n, w, VK_NULL_HANDLE, &mem);
     X.uds(d, n, pw, nc, c);
+    if (hud_on || merge_on) { hudds_write(n, w, VK_NULL_HANDLE); hudds_copy(nc, c); }
     free(mem);
 }
 
@@ -554,8 +556,10 @@ static void *patch_tmpl_data(Tmpl *t, const void *data) {
     return c;
 }
 static VKAPI_ATTR void VKAPI_CALL my_udst(VkDevice d, VkDescriptorSet s, VkDescriptorUpdateTemplate t, const void *data) {
-    void *c = patch_tmpl_data(cget(&tmpls, HK(t)), data);
+    Tmpl *tm = cget(&tmpls, HK(t));
+    void *c = patch_tmpl_data(tm, data);
     X.udst(d, s, t, c ? c : data);
+    if ((hud_on || merge_on) && tm) hudds_tmpl(s, tm->n, tm->e, data);
     free(c);
 }
 
@@ -716,6 +720,7 @@ static void push_set(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayou
     X.uds(X.d, n, pw, 0, NULL);
     free(mem);
     X.cbds(cb, bp, layout, set, 1, &ds, 0, NULL);
+    if (hud_on || merge_on) { hudds_write(n, w, ds); tr_bind(cb, bp, set, 1, &ds); if (merge_on) rpm_bind(cb, bp, set, 1, &ds); }
 }
 static VKAPI_ATTR void VKAPI_CALL my_cpds(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t set,
                                           uint32_t n, const VkWriteDescriptorSet *w) {
@@ -729,7 +734,9 @@ static void push_tmpl(VkCommandBuffer cb, VkDescriptorUpdateTemplate tmpl, VkPip
     void *c = patch_tmpl_data(t, data);
     X.udst(X.d, ds, tmpl, c ? c : data);
     free(c);
-    X.cbds(cb, bp_over != VK_PIPELINE_BIND_POINT_MAX_ENUM ? bp_over : t->bp, layout, set, 1, &ds, 0, NULL);
+    VkPipelineBindPoint bp = bp_over != VK_PIPELINE_BIND_POINT_MAX_ENUM ? bp_over : t->bp;
+    X.cbds(cb, bp, layout, set, 1, &ds, 0, NULL);
+    if (hud_on || merge_on) { hudds_tmpl(ds, t->n, t->e, data); tr_bind(cb, bp, set, 1, &ds); if (merge_on) rpm_bind(cb, bp, set, 1, &ds); }
 }
 static VKAPI_ATTR void VKAPI_CALL my_cpdst(VkCommandBuffer cb, VkDescriptorUpdateTemplate tmpl, VkPipelineLayout layout, uint32_t set, const void *data) {
     push_tmpl(cb, tmpl, layout, set, data, VK_PIPELINE_BIND_POINT_MAX_ENUM);
@@ -849,6 +856,7 @@ void compat_memprops(VkPhysicalDevice pd, void *pnext) {
 
 /* ------------------------------------------------------------------ multi draw */
 static VKAPI_ATTR void VKAPI_CALL my_cdm(VkCommandBuffer cb, uint32_t n, const VkMultiDrawInfoEXT *vi, uint32_t ic, uint32_t fi, uint32_t stride) {
+    if (merge_on) rpm_draw(cb);
     for (uint32_t i = 0; i < n; i++) {
         const VkMultiDrawInfoEXT *d = (const void *)((const char *)vi + (size_t)i * stride);
         if (compat_drawid) compat_drawid(cb, i);
@@ -857,6 +865,7 @@ static VKAPI_ATTR void VKAPI_CALL my_cdm(VkCommandBuffer cb, uint32_t n, const V
 }
 static VKAPI_ATTR void VKAPI_CALL my_cdmi(VkCommandBuffer cb, uint32_t n, const VkMultiDrawIndexedInfoEXT *ii, uint32_t ic, uint32_t fi,
                                           uint32_t stride, const int32_t *vo) {
+    if (merge_on) rpm_draw(cb);
     for (uint32_t i = 0; i < n; i++) {
         const VkMultiDrawIndexedInfoEXT *d = (const void *)((const char *)ii + (size_t)i * stride);
         if (compat_drawid) compat_drawid(cb, i);
